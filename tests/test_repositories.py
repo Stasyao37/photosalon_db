@@ -3,7 +3,7 @@ import unittest
 from photosalon.config import AppConfig, DatabaseConfig, load_config
 from photosalon.repositories.mock import MockRepository
 from photosalon.repositories.mssql import MssqlRepository
-from photosalon.database import MssqlDatabase
+from photosalon.database import Database
 
 
 class MockRepositoryTests(unittest.TestCase):
@@ -27,7 +27,7 @@ class MockRepositoryTests(unittest.TestCase):
 class MssqlRepositoryTests(unittest.TestCase):
     def test_unimplemented_read_is_explicit(self) -> None:
         config = DatabaseConfig()
-        repository = MssqlRepository(MssqlDatabase(config))
+        repository = MssqlRepository(Database(config, "user", "password"))
         with self.assertRaises(NotImplementedError):
             repository.list("clients")
 

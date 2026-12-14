@@ -2,19 +2,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..database import MssqlDatabase
+from ..database import Database
 from ..repository import Record
 
 
 class MssqlRepository:
     """Architectural placeholder. SQL object names are intentionally not invented."""
 
-    def __init__(self, database: MssqlDatabase) -> None:
+    def __init__(self, database: Database) -> None:
         self.database = database
 
     def check_connection(self) -> None:
-        with self.database.connect():
-            pass
+        connection = self.database.connect()
+        connection.close()
 
     def list(self, entity: str) -> list[Record]:
         raise NotImplementedError("МSSQL-репозиторий ещё не реализован")

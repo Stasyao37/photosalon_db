@@ -6,7 +6,6 @@ from typing import Any, Callable
 import flet as ft
 
 from .config import load_config
-from .database import MssqlDatabase
 from .repository import Record, Repository
 from .repositories.mock import MockRepository
 from .repositories.mssql import MssqlRepository
@@ -121,7 +120,7 @@ class PhotosalonApp:
         self.config = config
         self.repository: Repository
         if config.data_source == "mssql":
-            self.repository = MssqlRepository(MssqlDatabase(config.database))
+            raise RuntimeError("Вход в MSSQL по токену ещё не реализован")
         else:
             self.repository = MockRepository()
         self.views: dict[str, ft.Control] = {}
