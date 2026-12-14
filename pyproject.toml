@@ -1,0 +1,21 @@
+[project]
+name = "photosalon"
+version = "0.1.0"
+description = "Desktop application for Photosalon"
+readme = "README.md"
+authors = [
+    { name = "Stasyao37", email = "kapitonov.stass@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "flet>=1.0.5",
+    "pyodbc>=5.5.0",
+    "python-dotenv>=1.2.4",
+]
+
+[project.scripts]
+photosalon = "photosalon:main"
+
+[build-system]
+requires = ["uv_build>=0.12.24,<0.13.0"]
+build-backend = "uv_build"
