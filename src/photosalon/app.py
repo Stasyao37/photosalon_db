@@ -606,7 +606,13 @@ class PhotosalonApp:
 
 
 def main(page: ft.Page) -> None:
-    PhotosalonApp(page).build()
+    config = load_config()
+    if config.data_source == "mssql":
+        from .mssql_ui import MssqlApp
+
+        MssqlApp(page, config).build()
+    else:
+        PhotosalonApp(page).build()
 
 
 if __name__ == "__main__":
