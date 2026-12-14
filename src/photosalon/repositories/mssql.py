@@ -37,6 +37,13 @@ class MssqlRepository:
     def labels(self, entity: str, field: str = "name") -> dict[int, str]:
         raise NotImplementedError("МSSQL-репозиторий ещё не реализован")
 
+    def get_current_employee(self) -> dict:
+        rows = self.database.query("EXEC dbo.sp_Текущий_Сотрудник")
+
+        if len(rows) != 1:
+            raise ValueError("Не удалось получить профиль сотрудника")
+        return rows[0]
+
     def database_metadata(self) -> dict[str, Any]:
         return {
             "server": self.database.config.server or "Не настроен",
