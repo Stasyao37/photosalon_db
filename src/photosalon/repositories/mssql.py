@@ -43,7 +43,7 @@ class MssqlRepository:
             "clients": "SELECT ID_клиента AS id, Имя AS name, Телефон AS phone FROM dbo.v_Клиент_Статистика ORDER BY ID_клиента",
             "employees": "SELECT ID_сотрудника AS id, ФИО AS name, Должность AS role, Статус_сотрудника AS status FROM dbo.Сотрудник ORDER BY ID_сотрудника",
             "materials": "SELECT ID_материала AS id, Наименование AS name, Остаток AS stock, Потребность_активных_заказов AS reserved, Свободный_остаток AS available, Ожидается_по_закупкам AS expected FROM dbo.v_Материал_Остатки ORDER BY ID_материала",
-            "orders": "SELECT ID_заказа AS id, ID_клиента AS client_id, Дата_заказа AS date, Статус AS status, Итоговая_сумма AS total, Менеджер AS registrar, Фотограф AS performer FROM dbo.v_Заказ_Подробно ORDER BY ID_заказа",
+            "orders": "SELECT ID_заказа AS id, ID_клиента AS client_id, Клиент AS client_name, Телефон AS client_phone, Дата_заказа AS date, Статус AS status, Итоговая_сумма AS total, Менеджер AS registrar, Фотограф AS performer FROM dbo.v_Заказ_Подробно ORDER BY ID_заказа",
             "purchases": "SELECT ID_закупки AS id, ID_материала AS material_id, ID_сотрудника_оформ AS employee_id, Количество AS quantity, Дата_закупки AS date, Статус_закупки AS status FROM dbo.Закупка ORDER BY ID_закупки",
             "order_items": "SELECT ID_заказа AS order_id, ID_услуги AS service_id, Количество AS quantity, Цена_на_момент AS price FROM dbo.v_Состав_заказа_Подробно ORDER BY ID_заказа, ID_услуги",
             "consumption": "SELECT ID_услуги AS service_id, ID_материала AS material_id, Количество_расхода AS quantity FROM dbo.Норма_расхода ORDER BY ID_услуги, ID_материала",

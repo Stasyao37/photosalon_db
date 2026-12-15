@@ -11,6 +11,7 @@ import pyodbc
 
 from .config import AppConfig
 from .session import authenticate, error_message
+from .search import matches_record
 
 
 @dataclass(frozen=True)
@@ -90,7 +91,25 @@ LABELS = {
     "date": "Дата", "total": "Сумма", "client_id": "ID клиента", "registrar": "Менеджер",
     "performer": "Фотограф", "material_id": "ID материала", "employee_id": "ID сотрудника",
     "quantity": "Количество",
+    "client_name": "Клиент", "client_phone": "Телефон",
+    "ID_заказа": "№ заказа", "ID_материала": "№", "ID_услуги": "№",
+    "ID_клиента": "№ клиента", "ID_сотрудника": "№",
+    "Дата_заказа": "Дата", "Дата_закупки": "Дата",
+    "Потребность_активных_заказов": "Резерв",
+    "Свободный_остаток": "Свободно", "Ожидается_по_закупкам": "Ожидается",
 }
+
+STATUS_COLORS = {
+    "Принят": (ft.Colors.BLUE_50, ft.Colors.BLUE_900),
+    "В работе": (ft.Colors.AMBER_50, ft.Colors.AMBER_900),
+    "Выполнен": (ft.Colors.GREEN_50, ft.Colors.GREEN_900),
+    "Отменён": (ft.Colors.BLUE_GREY_50, ft.Colors.BLUE_GREY_800),
+    "Создана": (ft.Colors.BLUE_50, ft.Colors.BLUE_900),
+    "Выполнена": (ft.Colors.GREEN_50, ft.Colors.GREEN_900),
+    "Отменена": (ft.Colors.BLUE_GREY_50, ft.Colors.BLUE_GREY_800),
+}
+
+RAIL_WIDTH = 192
 
 
 class MssqlApp:
@@ -117,6 +136,7 @@ class MssqlApp:
         self.page.window.height = 760
         self.page.window.min_width = 920
         self.page.window.min_height = 600
+        self.page.on_resize = self.resize
         self.login_view()
 
     def login_view(self, message=""):
@@ -188,6 +208,8 @@ class MssqlApp:
         self.actions = ft.Row(wrap=True)
         self.rail = ft.NavigationRail(
             extended=True,
+            width=RAIL_WIDTH,
+            min_extended_width=RAIL_WIDTH,
             selected_index=0,
             destinations=[ft.NavigationRailDestination(icon=SCREENS[key][1], label=SCREENS[key][0]) for key in self.keys],
             on_change=self.navigate,
@@ -206,6 +228,11 @@ class MssqlApp:
 
     # Чтение данных и навигация
 
+    def resize(self, _):
+        if self.employee is not None and self.rows:
+            self.render_table()
+            self.page.update()
+
     async def navigate(self, event):
         self.key = self.keys[event.control.selected_index]
         self.search.value = ""
@@ -222,6 +249,8 @@ class MssqlApp:
         self.table.content = ft.Text("Загрузка…")
         self.actions.controls = []
         self.status.value = ""
+        self.search.label = ("Поиск по имени или телефону" if key in {"clients", "orders"}
+                             else "Поиск в загруженных данных")
         self.progress.visible = True
         self.page.update()
         try:
@@ -265,24 +294,132 @@ class MssqlApp:
             await self.open_action(action)
         return handler
 
+    def row_actions(self, row):
+        actions = [action for action in self.available_actions()
+                   if action.fields and action.fields[0][1] == "id"]
+        status = row.get("status", row.get("Статус", row.get("Статус_сотрудника")))
+        transitions = {
+            "Отменить заказ": "Принят",
+            "Изменить состав": "Принят",
+            "Начать заказ": "Принят",
+            "Завершить заказ": "В работе",
+            "Выполнить закупку": "Создана",
+            "Отменить закупку": "Создана",
+            "Заменить сотрудника": "Действующий",
+            "Выдать токен": "Действующий",
+            "Перевыпустить токен": "Действующий",
+        }
+        return [action for action in actions
+                if action.title not in transitions or status == transitions[action.title]]
+
+    def row_action_handler(self, action, row):
+        generation, key = self.generation, self.key
+
+        async def handler(_):
+            if (generation != self.generation or key != self.key or self.busy
+                    or not any(current is row for current in self.rows)):
+                return
+            self.selected = row
+            self.render_table()
+            self.page.update()
+            await self.open_action(action, row)
+        return handler
+
+    def row_menu_items(self, row):
+        return [ft.PopupMenuItem(content=action.title,
+                                 on_click=self.row_action_handler(action, row))
+                for action in self.row_actions(row)]
+
+    def row_cell(self, row, key, width):
+        value = self.format_value(row.get(key))
+        content = ft.Text(value, size=14, no_wrap=False)
+        if key == "client_name":
+            content = ft.Column([
+                content,
+                ft.Text(str(row.get("client_phone") or "Телефон не указан"),
+                        size=12, color=ft.Colors.BLUE_GREY_700),
+            ], spacing=3, tight=True)
+        if key in {"status", "Статус", "Статус_закупки"} and value in STATUS_COLORS:
+            background, foreground = STATUS_COLORS[value]
+            content = ft.Container(
+                ft.Text(value, size=12, weight=ft.FontWeight.W_600, color=foreground),
+                bgcolor=background, border_radius=8,
+                padding=ft.Padding.symmetric(horizontal=8, vertical=5),
+            )
+        text = ft.Container(content, width=width, padding=ft.Padding.symmetric(vertical=8),
+                            alignment=ft.Alignment.CENTER_LEFT)
+        items = self.row_menu_items(row)
+        if items:
+            return ft.ContextMenu(content=text, secondary_items=items)
+        return text
+
+    def column_widths(self, columns, has_actions):
+        minimums = []
+        weights = []
+        for key in columns:
+            label = LABELS.get(key, key).casefold()
+            if key.casefold().startswith("id"):
+                minimum, weight = 48, 0
+            elif "дата" in label:
+                minimum, weight = 96, 0
+            elif "статус" in label:
+                minimum, weight = 110, 0
+            elif key in {"name", "client_name", "registrar", "performer"} or any(
+                word in label for word in ("наименование", "фио", "фотограф", "менеджер", "состав")
+            ):
+                minimum, weight = 120, 2
+            else:
+                minimum, weight = 80, 1
+            minimums.append(minimum)
+            weights.append(weight)
+        page_width = getattr(self.page, "width", None) or self.page.window.width or 1280
+        overhead = 64 + 16 + 12 * (len(columns) - 1)
+        if has_actions:
+            overhead += 52
+        spare = max(0, page_width - RAIL_WIDTH - overhead - sum(minimums))
+        total_weight = sum(weights) or 1
+        return {key: minimum + spare * weight / total_weight
+                for key, minimum, weight in zip(columns, minimums, weights)}
+
     def filter_rows(self, _):
         self.render_table()
         self.page.update()
 
     def render_table(self):
         query = (self.search.value or "").strip().casefold()
-        rows = [row for row in self.rows if query in " ".join(str(v) for v in row.values()).casefold()]
+        rows = [row for row in self.rows if matches_record(row, query)]
         if not rows:
             self.table.content = ft.Text("Записей нет")
             return
         columns = list(rows[0])
-        self.table.content = ft.Column([ft.Row([ft.DataTable(
-            columns=[ft.DataColumn(ft.Text(LABELS.get(key, key.replace("_", " ")))) for key in columns],
-            rows=[ft.DataRow(
+        if "client_name" in columns:
+            columns = [key for key in columns if key not in {"client_id", "client_phone"}]
+        has_actions = any(self.row_actions(row) for row in rows)
+        widths = self.column_widths(columns, has_actions)
+        headings = [ft.DataColumn(ft.Container(
+            ft.Text(LABELS.get(key, key.replace("_", " ")), size=12, no_wrap=False),
+            width=widths[key], tooltip=key.replace("_", " "),
+        )) for key in columns]
+        if has_actions:
+            headings.append(ft.DataColumn(ft.Container(width=40)))
+        table_rows = []
+        for row in rows:
+            cells = [ft.DataCell(self.row_cell(row, key, widths[key])) for key in columns]
+            if has_actions:
+                cells.append(ft.DataCell(ft.PopupMenuButton(
+                    tooltip="Действия со строкой", items=self.row_menu_items(row),
+                    disabled=not self.row_actions(row),
+                )))
+            table_rows.append(ft.DataRow(
                 selected=row is self.selected,
-                on_select_change=self.selection_handler(row),
-                cells=[ft.DataCell(ft.Text(self.format_value(row.get(key)))) for key in columns],
-            ) for row in rows],
+                on_select_change=self.selection_handler(row), cells=cells,
+            ))
+        self.table.content = ft.Column([ft.Row([ft.DataTable(
+            columns=headings, rows=table_rows,
+            show_checkbox_column=False,
+            column_spacing=12, horizontal_margin=8,
+            heading_row_height=64,
+            data_row_min_height=52, data_row_max_height=float("inf"),
         )], scroll=ft.ScrollMode.AUTO)], scroll=ft.ScrollMode.AUTO)
 
     def selection_handler(self, row):
@@ -302,12 +439,12 @@ class MssqlApp:
 
     # Формы бизнес-операций
 
-    async def open_action(self, action):
+    async def open_action(self, action, row=None):
         if self.busy or self.repository is None:
             return
         generation = self.generation
         repository = self.repository
-        selected = dict(self.selected or {})
+        selected = dict(row if row is not None else self.selected or {})
         choices = {}
         initial_pairs = []
         self.busy = True
@@ -401,6 +538,8 @@ class MssqlApp:
         self.page.show_dialog(self.dialog)
 
     def form_field(self, label, kind, choices, selected, initial_pairs=()):
+        if kind == "clients":
+            return self.client_picker(choices["clients"])
         if kind in {"items", "norms"}:
             return self.pair_editor(label, choices["services" if kind == "items" else "materials"], initial_pairs)
         options = {
@@ -426,7 +565,8 @@ class MssqlApp:
                 initial = date.today().isoformat()
             if kind in {"Отменён", "В работе", "Выполнен", "Выполнена", "Отменена"}:
                 initial = kind
-            control = ft.TextField(label=label, value=initial, read_only=initial == kind,
+            control = ft.TextField(label=label, value=initial,
+                                   read_only=initial == kind or (kind == "id" and bool(initial)),
                                    hint_text="ГГГГ-ММ-ДД" if kind == "date" else None)
 
         def read():
@@ -452,6 +592,36 @@ class MssqlApp:
                 return ids
             return value
         return control, read
+
+    def client_picker(self, clients):
+        lookup = {str(client["id"]): client for client in clients}
+
+        def options(rows):
+            return [ft.DropdownOption(
+                key=str(client["id"]),
+                text=f'{client["name"]} · {client.get("phone") or "Телефон не указан"}',
+            ) for client in rows]
+
+        dropdown = ft.Dropdown(label="Клиент", options=options(clients))
+        empty = ft.Text("Клиент не найден", visible=not clients, color=ft.Colors.BLUE_GREY_700)
+
+        def filter_clients(_):
+            found = [client for client in clients if matches_record(client, search.value or "")]
+            dropdown.options = options(found)
+            if dropdown.value not in {str(client["id"]) for client in found}:
+                dropdown.value = None
+            empty.visible = not found
+            self.page.update()
+
+        search = ft.TextField(label="Найти клиента по имени или телефону", on_change=filter_clients,
+                              prefix_icon=ft.Icons.SEARCH)
+
+        def read():
+            if dropdown.value not in lookup:
+                raise ValueError("Выберите клиента из списка")
+            return lookup[dropdown.value]["id"]
+
+        return ft.Column([search, dropdown, empty], tight=True, spacing=8), read
 
     def pair_editor(self, label, choices, initial_pairs=()):
         rows = ft.Column()

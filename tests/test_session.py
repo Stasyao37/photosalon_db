@@ -56,6 +56,64 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.app = MssqlApp(self.page, AppConfig('mssql', DatabaseConfig()))
         self.app.build()
 
+    async def test_client_picker_distinguishes_namesakes_and_clears_hidden_selection(self):
+        clients = [
+            {"id": 1, "name": "Анна", "phone": "+79161111111"},
+            {"id": 2, "name": "Анна", "phone": "+79162222222"},
+        ]
+        picker, read = self.app.client_picker(clients)
+        search, dropdown, empty = picker.controls
+        self.assertIn('+79162222222', dropdown.options[1].text)
+        dropdown.value = '1'
+        search.value = '8 (916) 222-22-22'
+        search.on_change(None)
+        self.assertEqual([option.key for option in dropdown.options], ['2'])
+        self.assertIsNone(dropdown.value)
+        with self.assertRaises(ValueError):
+            read()
+        dropdown.value = '2'
+        self.assertEqual(read(), 2)
+        search.value = 'нет такого клиента'
+        search.on_change(None)
+        self.assertTrue(empty.visible)
+        self.assertIsNone(dropdown.value)
+
+    async def test_order_creation_submits_id_of_client_found_by_phone(self):
+        repository = Mock()
+        repository.list.side_effect = lambda entity: {
+            'clients': [{'id': 17, 'name': 'Анна', 'phone': '+79161234567'}],
+            'services': [{'id': 3, 'name': 'Печать фото'}],
+            'orders': [],
+        }[entity]
+        repository.create_order.return_value = {'ID_заказа': 25}
+        self.app.repository = repository
+        self.app.employee = {'ID_сотрудника': 1, 'ФИО': 'Тест', 'Должность': 'Менеджер'}
+        self.app.workspace()
+        await self.app.open_action(ACTIONS['orders'][0])
+        picker, items = self.app.dialog.content.controls[:2]
+        search, dropdown, _ = picker.controls
+        search.value = '123-45-67'
+        search.on_change(None)
+        dropdown.value = dropdown.options[0].key
+        items.controls[1].controls[0].controls[0].value = '3'
+        await self.app.dialog.actions[-1].on_click(None)
+        repository.create_order.assert_called_once_with(17, [(3, 1)])
+
+    async def test_orders_display_client_contacts_and_search_formatted_phone(self):
+        self.app.employee = {'ID_сотрудника': 1, 'ФИО': 'Тест', 'Должность': 'Менеджер'}
+        self.app.workspace()
+        self.app.rows = [
+            {'id': 1, 'client_id': 17, 'client_name': 'Анна', 'client_phone': '+79161234567'},
+            {'id': 2, 'client_id': 18, 'client_name': 'Анна', 'client_phone': '+79169999999'},
+        ]
+        self.app.search.value = '8 (916) 123-45-67'
+        self.app.render_table()
+        table = self.app.table.content.controls[0].controls[0]
+        self.assertEqual(len(table.rows), 1)
+        client_cell = table.rows[0].cells[1].content.content.content
+        self.assertEqual(client_cell.controls[0].value, 'Анна')
+        self.assertEqual(client_cell.controls[1].value, '+79161234567')
+
     async def test_logout_during_login_discards_late_profile(self):
         started, release = threading.Event(), threading.Event()
         def slow_auth(*args):
@@ -103,3 +161,71 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         dialog.actions[0].on_click(None)
         self.assertEqual(token_control.value, '')
         self.assertIsNone(self.app.employee)
+
+    async def test_row_menu_binds_operation_to_clicked_record(self):
+        repository = Mock()
+        repository.update_order_status.return_value = {"ID_заказа": 22}
+        self.app.repository = repository
+        self.app.employee = {"ID_сотрудника": 1, "ФИО": "Тест", "Должность": "Менеджер"}
+        self.app.workspace()
+        first = {"id": 11, "status": "Принят"}
+        clicked = {"id": 22, "status": "Принят"}
+        self.app.rows = [first, clicked]
+        self.app.selected = first
+        repository.list.return_value = [clicked]
+        menu_item = next(item for item in self.app.row_menu_items(clicked) if item.content == "Отменить заказ")
+        await menu_item.on_click(None)
+        identifier = self.app.dialog.content.controls[0]
+        self.assertEqual(identifier.value, '22')
+        self.assertTrue(identifier.read_only)
+        await self.app.dialog.actions[-1].on_click(None)
+        repository.update_order_status.assert_called_once_with(22, 'Отменён')
+
+    async def test_stale_menu_does_not_open_operation_after_reload(self):
+        from unittest.mock import AsyncMock
+        self.app.employee = {"ID_сотрудника": 1, "ФИО": "Тест", "Должность": "Менеджер"}
+        self.app.workspace()
+        row = {"id": 1, "status": "Принят"}
+        self.app.rows = [row]
+        handler = self.app.row_action_handler(ACTIONS['orders'][2], row)
+        self.app.rows = [dict(row)]
+        with patch.object(self.app, 'open_action', new_callable=AsyncMock) as open_action:
+            await handler(None)
+            open_action.assert_not_awaited()
+
+    async def test_context_actions_follow_role_and_status(self):
+        cases = (
+            ('Менеджер', 'orders', {'id': 1, 'status': 'Выполнен'}, {'get_order_requirements', 'get_order_items'}),
+            ('Фотограф', 'queue', {'ID_заказа': 1, 'Статус': 'Принят'}, {'update_order_status', 'get_order_items', 'get_order_requirements'}),
+            ('Директор', 'orders', {'id': 1, 'status': 'Принят'}, {'get_order_items', 'get_order_requirements'}),
+            ('Менеджер', 'materials', {'ID_материала': 3}, {'write_off_material'}),
+        )
+        for role, key, row, expected in cases:
+            self.app.employee = {'Должность': role}
+            self.app.key = key
+            self.assertEqual({action.method for action in self.app.row_actions(row)}, expected)
+        self.app.employee = {'Должность': 'Фотограф'}
+        self.app.key = 'queue'
+        self.assertNotIn('Завершить заказ', [action.title for action in self.app.row_actions({'Статус': 'Принят'})])
+
+    async def test_queue_columns_fit_normal_window_and_expand_long_text(self):
+        columns = ['ID_заказа', 'Дата_заказа', 'Статус', 'Клиент', 'Фотограф', 'Состав']
+        self.page.width = 1280
+        widths = self.app.column_widths(columns, True)
+        self.assertLessEqual(sum(widths.values()) + 192 + 192, self.page.width)
+        self.assertGreater(widths['Состав'], widths['ID_заказа'])
+        self.page.width = 1600
+        wider = self.app.column_widths(columns, True)
+        self.assertGreater(wider['Состав'], widths['Состав'])
+        self.assertEqual(wider['ID_заказа'], widths['ID_заказа'])
+
+    async def test_status_cells_keep_text_and_distinct_colors(self):
+        from photosalon.mssql_ui import STATUS_COLORS
+        self.app.employee = {'Должность': 'Фотограф'}
+        self.app.key = 'services'
+        for status in ('Принят', 'В работе', 'Выполнен', 'Отменён'):
+            cell = self.app.row_cell({'Статус': status}, 'Статус', 110)
+            self.assertEqual(cell.content.content.value, status)
+            self.assertEqual(cell.content.bgcolor, STATUS_COLORS[status][0])
+        self.assertEqual(len(set(STATUS_COLORS[status][0] for status in
+                                 ('Принят', 'В работе', 'Выполнен', 'Отменён'))), 4)
