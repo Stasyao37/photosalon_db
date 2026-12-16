@@ -59,12 +59,12 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_context_read_opens_result_without_intermediate_form(self):
         cases = (
-            ('Менеджер', 'orders', {'id': 22}, 'get_order_items', 22),
-            ('Менеджер', 'orders', {'id': 22}, 'get_order_requirements', 22),
-            ('Менеджер', 'clients', {'ID_клиента': 17}, 'get_client_history', 17),
-            ('Директор', 'services', {'ID_услуги': 3}, 'get_service_materials', 3),
+            ('Менеджер', 'orders', {'id': 22, 'client_name': 'Анна'}, 'get_order_items', 22, 'Состав заказа 22, Анна'),
+            ('Менеджер', 'orders', {'id': 22, 'client_name': 'Анна'}, 'get_order_requirements', 22, 'Потребность материалов заказа 22, Анна'),
+            ('Менеджер', 'clients', {'ID_клиента': 17, 'Имя': 'Анна'}, 'get_client_history', 17, 'История клиента Анна'),
+            ('Директор', 'services', {'ID_услуги': 3, 'Наименование': 'Печать'}, 'get_service_materials', 3, 'Нормы услуги «Печать»'),
         )
-        for role, key, row, method, identifier in cases:
+        for role, key, row, method, identifier, title in cases:
             with self.subTest(method=method):
                 self.app.repository = Mock()
                 getattr(self.app.repository, method).return_value = [{'Результат': 'Данные'}]
@@ -77,7 +77,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
                     await self.app.row_action_handler(action, row)(None)
                     show_dialog.assert_called_once()
                 getattr(self.app.repository, method).assert_called_once_with(identifier)
-                self.assertEqual(self.app.dialog.title.value, action.title)
+                self.assertEqual(self.app.dialog.title.value, title)
                 self.assertEqual(self.app.dialog.actions[0].content, 'Закрыть')
                 self.assertFalse(self.app.busy)
                 self.assertFalse(self.app.progress.visible)
@@ -251,7 +251,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.app.employee = {"ID_сотрудника": 1, "ФИО": "Тест", "Должность": "Менеджер"}
         self.app.workspace()
         first = {"id": 11, "status": "Принят"}
-        clicked = {"id": 22, "status": "Принят"}
+        clicked = {"id": 22, "status": "Принят", "client_name": "Анна"}
         self.app.rows = [first, clicked]
         self.app.selected = first
         repository.list.return_value = [clicked]
@@ -262,6 +262,34 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(identifier.read_only)
         await self.app.dialog.actions[-1].on_click(None)
         repository.update_order_status.assert_called_once_with(22, 'Отменён')
+        self.assertEqual(self.app.dialog.title.value, 'Изменён статус заказа 22, Анна — Отменён')
+
+    async def test_toolbar_history_uses_name_for_entered_client(self):
+        self.app.repository = Mock()
+        self.app.repository.get_client_history.return_value = []
+        self.app.employee = {'ID_сотрудника': 1, 'ФИО': 'Тест', 'Должность': 'Менеджер'}
+        self.app.workspace()
+        self.app.key = 'clients'
+        self.app.rows = [{'ID_клиента': 17, 'Имя': 'Анна'}, {'ID_клиента': 18, 'Имя': 'Мария'}]
+        await self.app.open_action(ACTIONS['clients'][2])
+        self.app.dialog.content.controls[0].value = '18'
+        await self.app.dialog.actions[-1].on_click(None)
+        self.assertEqual(self.app.dialog.title.value, 'История клиента Мария')
+
+    async def test_creation_titles_use_returned_ids_and_target_names(self):
+        from photosalon.result_views import result_title
+        self.assertEqual(result_title(ACTIONS['orders'][0], [17, [(3, 1)]], {'ID_заказа': 25},
+                                      choices={'clients': [{'id': 17, 'name': 'Анна'}]}),
+                         'Создан заказ 25, Анна')
+        self.assertEqual(result_title(ACTIONS['employees'][0], ['Иван Петров', 'Менеджер'], {'ID_сотрудника': 8}),
+                         'Принят сотрудник Иван Петров')
+        self.assertEqual(result_title(ACTIONS['employees'][1], [8, 'Пётр Иванов'], {}, {'name': 'Иван Петров'}),
+                         'Замена сотрудника Иван Петров → Пётр Иванов')
+        self.assertEqual(result_title(ACTIONS['services'][0], ['Печать', '10.00', [(1, 1)]], {}),
+                         'Создана услуга «Печать»')
+        self.assertEqual(result_title(ACTIONS['purchases'][0], [3, 10], {'ID_закупки': 50},
+                                      choices={'materials': [{'id': 3, 'name': 'Бумага'}]}),
+                         'Создана закупка 50, Бумага')
 
     async def test_stale_menu_does_not_open_operation_after_reload(self):
         from unittest.mock import AsyncMock
@@ -481,5 +509,5 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(table.rows), 1)
         self.app.close_dialog()
         self.app.show_result(ACTIONS['clients'][0], ['Тест', 'телефон'], {'ID_клиента': 1, 'Создан': False})
-        self.assertEqual(self.app.dialog.title.value, 'Клиент уже существует')
+        self.assertEqual(self.app.dialog.title.value, 'Клиент 1 уже существует')
         self.assertIn('существующего клиента', self.app.dialog.content.controls[0].value)

@@ -11,7 +11,7 @@ import pyodbc
 from .config import AppConfig
 from .session import authenticate, error_message
 from .search import matches_record
-from .result_views import column_label, result_table
+from .result_views import column_label, result_table, result_title
 from .analytics_ui import AnalyticsView
 
 
@@ -549,6 +549,7 @@ class MssqlApp:
         direct = row is not None and not action.writing
         repository = self.repository
         selected = dict(row if row is not None else self.selected or {})
+        source_rows = [dict(record) for record in self.rows]
         if action.method == "update_order_items" and not selected:
             self.status.value = "Выберите заказ в таблице, чтобы загрузить его состав и исторические цены"
             self.page.update()
@@ -620,6 +621,14 @@ class MssqlApp:
                 if confirmation is not None and not confirmation.value:
                     raise ValueError("Подтвердите кадровую операцию")
                 arguments = fixed_arguments if fixed_arguments is not None else [reader() for reader in readers]
+                context = selected
+                if action.fields and action.fields[0][1] == "id":
+                    id_keys = ("id", "ID_заказа", "ID_сотрудника", "ID_услуги", "ID_клиента", "ID_материала")
+                    context = next((record for record in source_rows
+                                    if any(record.get(key) == arguments[0] for key in id_keys)), selected)
+                if action.method == "create_client":
+                    context = next((record for record in source_rows
+                                    if record.get("Телефон", record.get("phone")) == arguments[1]), {})
                 if action.method in {"get_revenue", "get_service_popularity"} and arguments[0] > arguments[1]:
                     raise ValueError("Начало периода должно предшествовать окончанию")
             except (ValueError, InvalidOperation) as exc:
@@ -652,7 +661,7 @@ class MssqlApp:
                     if action.writing and not self_changed:
                         await self.refresh()
                     if generation == self.generation:
-                        self.show_result(action, arguments, result)
+                        self.show_result(action, arguments, result, context, choices)
             finally:
                 if generation == self.generation:
                     self.busy = False
@@ -877,7 +886,7 @@ class MssqlApp:
             self.dialog = None
         self.page.update()
 
-    def show_result(self, action, arguments, result):
+    def show_result(self, action, arguments, result, context=None, choices=None):
         if action.method == "process_orders":
             self.show_batch_result(result)
             return
@@ -924,7 +933,7 @@ class MssqlApp:
             self.close_dialog()
             dismiss(event)
         self.dialog = ft.AlertDialog(
-            modal=True, title=ft.Text("Клиент уже существует" if duplicate_client else "Операция выполнена" if action.writing else action.title),
+            modal=True, title=ft.Text(result_title(action, arguments, result, context, choices)),
             content=ft.Column(controls, tight=True, width=620, scroll=ft.ScrollMode.AUTO),
             actions=[ft.TextButton("Закрыть", on_click=done)],
             on_dismiss=dismiss,
@@ -949,7 +958,7 @@ class MssqlApp:
             data_row_min_height=48, data_row_max_height=float("inf"),
         )
         self.dialog = ft.AlertDialog(
-            modal=True, title=ft.Text("Пакетная обработка завершена"),
+            modal=True, title=ft.Text(f"Пакетная обработка завершена · заказов {len(records)}"),
             content=ft.Column([
                 ft.Text(f"Успешно — {successful} · Ошибок — {len(records) - successful}"),
                 ft.Row([table], scroll=ft.ScrollMode.AUTO),
