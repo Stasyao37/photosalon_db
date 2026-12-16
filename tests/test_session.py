@@ -57,6 +57,73 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.app = MssqlApp(self.page, AppConfig('mssql', DatabaseConfig()))
         self.app.build()
 
+    async def test_context_read_opens_result_without_intermediate_form(self):
+        cases = (
+            ('Менеджер', 'orders', {'id': 22}, 'get_order_items', 22),
+            ('Менеджер', 'orders', {'id': 22}, 'get_order_requirements', 22),
+            ('Менеджер', 'clients', {'ID_клиента': 17}, 'get_client_history', 17),
+            ('Директор', 'services', {'ID_услуги': 3}, 'get_service_materials', 3),
+        )
+        for role, key, row, method, identifier in cases:
+            with self.subTest(method=method):
+                self.app.repository = Mock()
+                getattr(self.app.repository, method).return_value = [{'Результат': 'Данные'}]
+                self.app.employee = {'ID_сотрудника': 1, 'ФИО': 'Тест', 'Должность': role}
+                self.app.workspace()
+                self.app.key = key
+                self.app.rows = [row]
+                action = next(action for action in self.app.row_actions(row) if action.method == method)
+                with patch.object(self.page, 'show_dialog', wraps=self.page.show_dialog) as show_dialog:
+                    await self.app.row_action_handler(action, row)(None)
+                    show_dialog.assert_called_once()
+                getattr(self.app.repository, method).assert_called_once_with(identifier)
+                self.assertEqual(self.app.dialog.title.value, action.title)
+                self.assertEqual(self.app.dialog.actions[0].content, 'Закрыть')
+                self.assertFalse(self.app.busy)
+                self.assertFalse(self.app.progress.visible)
+                self.app.close_dialog()
+
+    async def test_toolbar_read_still_requests_record(self):
+        self.app.repository = Mock()
+        self.app.employee = {'ID_сотрудника': 1, 'ФИО': 'Тест', 'Должность': 'Менеджер'}
+        self.app.workspace()
+        await self.app.open_action(ACTIONS['orders'][-1])
+        self.app.repository.get_order_items.assert_not_called()
+        self.assertEqual(self.app.dialog.actions[-1].content, 'Показать')
+
+    async def test_direct_read_error_is_visible_without_a_form(self):
+        self.app.repository = Mock()
+        self.app.repository.get_order_items.side_effect = pyodbc.Error('08001', 'connection failed')
+        self.app.employee = {'ID_сотрудника': 1, 'ФИО': 'Тест', 'Должность': 'Менеджер'}
+        self.app.workspace()
+        row = {'id': 22}
+        self.app.rows = [row]
+        with patch.object(self.page, 'show_dialog') as show_dialog:
+            await self.app.row_action_handler(ACTIONS['orders'][-1], row)(None)
+            show_dialog.assert_not_called()
+        self.assertIn('SQL Server', self.app.status.value)
+        self.assertFalse(self.app.busy)
+        self.assertFalse(self.app.progress.visible)
+
+    async def test_direct_read_does_not_open_a_dialog_after_navigation(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def delayed_read(*args):
+            entered.set()
+            await release.wait()
+            return []
+        self.app.repository = Mock()
+        self.app.employee = {'ID_сотрудника': 1, 'ФИО': 'Тест', 'Должность': 'Менеджер'}
+        self.app.workspace()
+        row = {'id': 22}
+        self.app.rows = [row]
+        with patch('photosalon.mssql_ui.asyncio.to_thread', side_effect=delayed_read), patch.object(self.page, 'show_dialog') as show_dialog:
+            task = asyncio.create_task(self.app.row_action_handler(ACTIONS['orders'][-1], row)(None))
+            await entered.wait()
+            self.app.request += 1
+            release.set()
+            await task
+            show_dialog.assert_not_called()
+
     async def test_client_picker_distinguishes_namesakes_and_clears_hidden_selection(self):
         clients = [
             {"id": 1, "name": "Анна", "phone": "+79161111111"},

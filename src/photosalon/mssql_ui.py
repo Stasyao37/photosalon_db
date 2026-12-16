@@ -545,6 +545,8 @@ class MssqlApp:
         if self.busy or self.repository is None:
             return
         generation = self.generation
+        ticket = self.request
+        direct = row is not None and not action.writing
         repository = self.repository
         selected = dict(row if row is not None else self.selected or {})
         if action.method == "update_order_items" and not selected:
@@ -641,7 +643,7 @@ class MssqlApp:
                     else:
                         error.value = error_message(exc, writing=action.writing)
             else:
-                if generation == self.generation:
+                if generation == self.generation and (not direct or ticket == self.request):
                     self.close_dialog()
                     self_changed = (
                         action.method in {"replace_employee", "regenerate_employee_token"}
@@ -660,6 +662,18 @@ class MssqlApp:
                     self.page.update()
 
         save = ft.FilledButton("Выполнить" if action.writing else "Показать", on_click=submit)
+        if direct:
+            self.status.value = ""
+            self.progress.visible = True
+            self.page.update()
+            try:
+                await submit(None)
+            finally:
+                if generation == self.generation and ticket == self.request:
+                    self.progress.visible = False
+                    self.status.value = error.value
+                    self.page.update()
+            return
         self.dialog = ft.AlertDialog(
             modal=True, title=ft.Text(action.title),
             content=ft.Column([*controls, error, progress], tight=True, width=580, scroll=ft.ScrollMode.AUTO),
