@@ -110,4 +110,5 @@ def result_table(records):
         column_spacing=12, horizontal_margin=8,
         heading_row_height=64, data_row_min_height=48, data_row_max_height=float('inf'),
     )
-    return ft.Row([table], scroll=ft.ScrollMode.AUTO)
+    width = sum(widths.values()) + 12 * (len(keys) - 1) + 16
+    return ft.Row([table], width=width, scroll=ft.ScrollMode.AUTO)

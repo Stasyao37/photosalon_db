@@ -894,8 +894,13 @@ class MssqlApp:
         else:
             records = [{"Результат": result}]
         controls = []
+        content_width = 620
         if isinstance(result, list):
-            controls.append(result_table(records))
+            table = result_table(records)
+            controls.append(table)
+            content_width = max(content_width, table.width or 0)
+        page_width = getattr(self.page, "width", None) or self.page.window.width or 1280
+        content_width = min(content_width, max(240, page_width - 64))
         for record in records if not isinstance(result, list) else []:
             for key, value in record.items():
                 if key == "Токен":
@@ -930,7 +935,10 @@ class MssqlApp:
             dismiss(event)
         self.dialog = ft.AlertDialog(
             modal=True, title=ft.Text(result_title(action, arguments, result, context, choices)),
-            content=ft.Column(controls, tight=True, width=620, scroll=ft.ScrollMode.AUTO),
+            content=ft.Column(controls, tight=True, width=content_width, scroll=ft.ScrollMode.AUTO),
+            inset_padding=ft.Padding.symmetric(horizontal=12, vertical=24),
+            content_padding=20,
+            title_padding=ft.Padding.only(left=20, right=20, top=20, bottom=12),
             actions=[ft.TextButton("Закрыть", on_click=done)],
             on_dismiss=dismiss,
         )
