@@ -180,7 +180,7 @@ class AnalyticsView(ft.Column):
             grouping = revenue_grouping(start, end)
             periods = revenue_periods(start, end, grouping)
             names = {'day': 'По дням', 'week': 'По неделям', 'month': 'По месяцам', 'year': 'По годам'}
-            controls.append(ft.Text(f'{names[grouping]} · по датам регистрации выполненных заказов', size=12))
+            controls.append(ft.Text(names[grouping], size=12))
             pattern = {'day': '%d.%m', 'week': '%d.%m', 'month': '%m.%Y', 'year': '%Y'}[grouping]
             points = [fc.LineChartDataPoint(
                 index, values.get(period, 0),

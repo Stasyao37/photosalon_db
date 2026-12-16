@@ -214,7 +214,7 @@ class MssqlApp:
         self.page.clean()
         self.keys = ROLE_SCREENS[self.employee["Должность"]]
         self.key = self.keys[0]
-        self.search = ft.TextField(label="Поиск в загруженных данных", on_change=self.filter_rows, width=420)
+        self.search = ft.TextField(label="Поиск", on_change=self.filter_rows, width=420)
         statuses = STATUS_FILTERS.get(self.key, ())
         self.status_filter = ft.Dropdown(
             label="Статус", value="Все", width=190, on_select=self.filter_rows,
@@ -282,7 +282,7 @@ class MssqlApp:
         self.actions.controls = []
         self.status.value = ""
         self.search.label = ("Поиск по имени или телефону" if key in {"clients", "orders"}
-                             else "Поиск в загруженных данных")
+                             else "Поиск")
         self.search.visible = key != "analytics"
         self.progress.visible = True
         self.page.update()
@@ -605,7 +605,7 @@ class MssqlApp:
             consequences = {
                 "replace_employee": "Прежний сотрудник потеряет доступ. Активные заказы фотографа будут переданы замене.",
                 "regenerate_employee_token": "Прежний токен перестанет действовать для новых подключений.",
-                "issue_employee_token": "Будет создана персональная учётная запись доступа к БД.",
+                "issue_employee_token": "Сотрудник получит доступ к приложению.",
             }
             controls.append(ft.Text(consequences[action.method]))
             confirmation = ft.Checkbox(label="Подтверждаю операцию для выбранного сотрудника", value=False)
@@ -866,11 +866,7 @@ class MssqlApp:
             return result
         controls = [ft.Text(label), rows, ft.TextButton("Добавить строку", on_click=add)]
         if preview:
-            controls.extend([
-                total,
-                ft.Text("Окончательную сумму рассчитает SQL Server при сохранении.",
-                        size=12, color=ft.Colors.BLUE_GREY_700),
-            ])
+            controls.append(total)
         return ft.Column(controls), read
 
     # Результаты операций и выдача токенов

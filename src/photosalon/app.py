@@ -225,7 +225,7 @@ class PhotosalonApp:
                     content=ft.Row([
                         ft.Icon(ft.Icons.INFO_OUTLINE, color=ft.Colors.BLUE_700),
                         ft.Text(
-                            "Демо-режим: CRUD изменяет данные в памяти.",
+                            "Демонстрационный режим. Изменения сохраняются до закрытия приложения.",
                             size=12,
                         ),
                     ]),
@@ -326,20 +326,8 @@ class PhotosalonApp:
         )
         log = self.database_log or ["Проверка подключения ещё не выполнялась."]
         return ft.Column([
-            self.heading("Базы данных", "Наглядная проверка подключения SQL Server для защиты"),
+            self.heading("Базы данных", "Сведения о подключении"),
             connection_card,
-            ft.Container(
-                ft.Row([
-                    ft.Icon(ft.Icons.INFO_OUTLINE, color=ft.Colors.BLUE_700),
-                    ft.Text(
-                        "В mock-режиме подключение к SQL Server не требуется.",
-                        size=12,
-                    ),
-                ]),
-                padding=12,
-                bgcolor=ft.Colors.BLUE_50,
-                border_radius=8,
-            ),
             self.section_title("Обнаруженные таблицы"),
             ft.Row([tables], scroll=ft.ScrollMode.AUTO),
             self.section_title("Представления для отчётов"),
