@@ -1,6 +1,6 @@
 import unittest
 
-from photosalon.config import AppConfig, DatabaseConfig, load_config
+from photosalon.config import DatabaseConfig
 from photosalon.repositories.mock import MockRepository
 from photosalon.repositories.mssql import MssqlRepository
 from photosalon.database import Database

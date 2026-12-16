@@ -4,7 +4,6 @@ import asyncio
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from typing import Any
 
 import flet as ft
 import pyodbc
@@ -12,6 +11,8 @@ import pyodbc
 from .config import AppConfig
 from .session import authenticate, error_message
 from .search import matches_record
+from .result_views import column_label, result_table
+from .analytics_ui import AnalyticsView
 
 
 @dataclass(frozen=True)
@@ -38,7 +39,6 @@ ACTIONS = {
     "queue": (
         Action("Начать заказ", "update_order_status", (("ID заказа", "id"), ("Новый статус", "В работе"))),
         Action("Завершить заказ", "update_order_status", (("ID заказа", "id"), ("Новый статус", "Выполнен"))),
-        Action("Обработать пакет", "process_orders", (("ID заказов через запятую", "ids"), ("Новый статус", "batch_status"))),
         Action("Состав заказа", "get_order_items", (("ID заказа", "id"),), False),
         Action("Потребность материалов", "get_order_requirements", (("ID заказа", "id"),), False),
     ),
@@ -111,6 +111,17 @@ STATUS_COLORS = {
 
 RAIL_WIDTH = 192
 
+STATUS_FILTERS = {
+    "orders": ("Принят", "В работе", "Выполнен", "Отменён"),
+    "queue": ("Принят", "В работе"),
+    "purchases": ("Создана", "Выполнена", "Отменена"),
+    "employees": ("Действующий", "Уволен"),
+}
+
+
+def row_status(row):
+    return row.get("status", row.get("Статус", row.get("Статус_сотрудника", row.get("Статус_закупки"))))
+
 
 class MssqlApp:
     def __init__(self, page: ft.Page, config: AppConfig):
@@ -122,6 +133,7 @@ class MssqlApp:
         self.request = 0
         self.rows = []
         self.selected = None
+        self.selected_ids = set()
         self.key = ""
         self.dialog = None
         self.busy = False
@@ -191,6 +203,7 @@ class MssqlApp:
         self.employee = None
         self.rows = []
         self.selected = None
+        self.selected_ids.clear()
         self.busy = False
         if self.dialog:
             self.close_dialog()
@@ -202,6 +215,17 @@ class MssqlApp:
         self.keys = ROLE_SCREENS[self.employee["Должность"]]
         self.key = self.keys[0]
         self.search = ft.TextField(label="Поиск в загруженных данных", on_change=self.filter_rows, width=420)
+        statuses = STATUS_FILTERS.get(self.key, ())
+        self.status_filter = ft.Dropdown(
+            label="Статус", value="Все", width=190, on_select=self.filter_rows,
+            options=[ft.DropdownOption(key=value) for value in ("Все", *statuses)], visible=bool(statuses),
+        )
+        self.batch_count = ft.Text()
+        self.batch_start = ft.FilledButton("Начать выбранные", on_click=self.batch_handler("В работе"))
+        self.batch_complete = ft.FilledButton("Завершить выбранные", on_click=self.batch_handler("Выполнен"))
+        self.batch_bar = ft.Row([self.batch_count, self.batch_start, self.batch_complete],
+                                wrap=True, visible=self.key == "queue")
+        self.update_batch_controls()
         self.status = ft.Text()
         self.progress = ft.ProgressBar(visible=False)
         self.table = ft.Container(expand=True)
@@ -221,8 +245,9 @@ class MssqlApp:
             ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
             self.progress,
             ft.Row([self.rail, ft.VerticalDivider(width=1), ft.Column([
-                ft.Row([self.search, ft.IconButton(ft.Icons.REFRESH, tooltip="Обновить", on_click=self.refresh)]),
-                self.actions, self.status, self.table,
+                ft.Row([self.search, self.status_filter,
+                        ft.IconButton(ft.Icons.REFRESH, tooltip="Обновить", on_click=self.refresh)], wrap=True),
+                self.actions, self.batch_bar, self.status, self.table,
             ], expand=True)], expand=True),
         ], expand=True))
 
@@ -236,6 +261,7 @@ class MssqlApp:
     async def navigate(self, event):
         self.key = self.keys[event.control.selected_index]
         self.search.value = ""
+        self.status_filter.value = "Все"
         await self.refresh()
 
     async def refresh(self, _=None):
@@ -246,14 +272,31 @@ class MssqlApp:
         repository = self.repository
         self.rows = []
         self.selected = None
+        self.selected_ids.clear()
+        self.batch_bar.visible = key == "queue"
+        self.update_batch_controls()
+        statuses = STATUS_FILTERS.get(key, ())
+        self.status_filter.visible = bool(statuses)
+        self.status_filter.options = [ft.DropdownOption(key=value) for value in ("Все", *statuses)]
         self.table.content = ft.Text("Загрузка…")
         self.actions.controls = []
         self.status.value = ""
         self.search.label = ("Поиск по имени или телефону" if key in {"clients", "orders"}
                              else "Поиск в загруженных данных")
+        self.search.visible = key != "analytics"
         self.progress.visible = True
         self.page.update()
         try:
+            if key == "analytics":
+                view = AnalyticsView(
+                    self.page, repository,
+                    lambda: generation == self.generation and ticket == self.request and self.key == key,
+                    self.logout,
+                )
+                self.table.content = view
+                self.page.update()
+                await view.load()
+                return
             reader = SCREENS[key][2]
             if reader:
                 rows = await asyncio.to_thread(getattr(repository, reader))
@@ -297,7 +340,7 @@ class MssqlApp:
     def row_actions(self, row):
         actions = [action for action in self.available_actions()
                    if action.fields and action.fields[0][1] == "id"]
-        status = row.get("status", row.get("Статус", row.get("Статус_сотрудника")))
+        status = row_status(row)
         transitions = {
             "Отменить заказ": "Принят",
             "Изменить состав": "Принят",
@@ -376,6 +419,8 @@ class MssqlApp:
         overhead = 64 + 16 + 12 * (len(columns) - 1)
         if has_actions:
             overhead += 52
+        if self.key == "queue":
+            overhead += 40
         spare = max(0, page_width - RAIL_WIDTH - overhead - sum(minimums))
         total_weight = sum(weights) or 1
         return {key: minimum + spare * weight / total_weight
@@ -385,9 +430,56 @@ class MssqlApp:
         self.render_table()
         self.page.update()
 
+    def visible_rows(self):
+        query = self.search.value or ""
+        status = self.status_filter.value
+        return [row for row in self.rows if matches_record(row, query)
+                and (status == "Все" or not self.status_filter.visible or row_status(row) == status)]
+
+    @staticmethod
+    def order_id(row):
+        return row.get("ID_заказа", row.get("id"))
+
+    def update_batch_controls(self):
+        selected = [row for row in self.rows if self.order_id(row) in self.selected_ids]
+        self.batch_count.value = f"Выбрано заказов — {len(selected)}"
+        self.batch_start.disabled = not selected or any(row_status(row) != "Принят" for row in selected)
+        self.batch_complete.disabled = not selected or any(row_status(row) != "В работе" for row in selected)
+        if selected and self.batch_start.disabled and self.batch_complete.disabled:
+            self.batch_count.value += " · выберите заказы с одним статусом"
+
+    def batch_handler(self, new_status):
+        async def handler(_):
+            if (self.busy or self.key != "queue" or self.employee is None
+                    or self.employee["Должность"] != "Фотограф"):
+                return
+            selected = [row for row in self.visible_rows() if self.order_id(row) in self.selected_ids]
+            expected = "Принят" if new_status == "В работе" else "В работе"
+            if not selected or any(row_status(row) != expected for row in selected):
+                return
+            ids = [self.order_id(row) for row in selected]
+            title = "Начать выбранные заказы" if new_status == "В работе" else "Завершить выбранные заказы"
+            await self.open_action(Action(title, "process_orders"), fixed_arguments=[ids, new_status])
+        return handler
+
+    def select_all(self, event):
+        ids = {self.order_id(row) for row in self.visible_rows()}
+        value = getattr(event, "data", None)
+        selecting = value in (True, "true") if value is not None else not ids.issubset(self.selected_ids)
+        if selecting:
+            self.selected_ids.update(ids)
+        else:
+            self.selected_ids.difference_update(ids)
+        self.render_table()
+        self.page.update()
+
     def render_table(self):
-        query = (self.search.value or "").strip().casefold()
-        rows = [row for row in self.rows if matches_record(row, query)]
+        rows = self.visible_rows()
+        if self.selected is not None and not any(self.selected is row for row in rows):
+            self.selected = None
+        if self.key == "queue":
+            self.selected_ids.intersection_update(self.order_id(row) for row in rows)
+            self.update_batch_controls()
         if not rows:
             self.table.content = ft.Text("Записей нет")
             return
@@ -396,8 +488,9 @@ class MssqlApp:
             columns = [key for key in columns if key not in {"client_id", "client_phone"}]
         has_actions = any(self.row_actions(row) for row in rows)
         widths = self.column_widths(columns, has_actions)
+        labels = LABELS | {"name": {"employees": "ФИО", "clients": "Имя"}.get(self.key, "Наименование")}
         headings = [ft.DataColumn(ft.Container(
-            ft.Text(LABELS.get(key, key.replace("_", " ")), size=12, no_wrap=False),
+            ft.Text(column_label(key, labels), size=12, no_wrap=False),
             width=widths[key], tooltip=key.replace("_", " "),
         )) for key in columns]
         if has_actions:
@@ -411,19 +504,28 @@ class MssqlApp:
                     disabled=not self.row_actions(row),
                 )))
             table_rows.append(ft.DataRow(
-                selected=row is self.selected,
+                selected=self.order_id(row) in self.selected_ids if self.key == "queue" else row is self.selected,
                 on_select_change=self.selection_handler(row), cells=cells,
             ))
         self.table.content = ft.Column([ft.Row([ft.DataTable(
             columns=headings, rows=table_rows,
-            show_checkbox_column=False,
+            show_checkbox_column=self.key == "queue", checkbox_horizontal_margin=8,
+            on_select_all=self.select_all if self.key == "queue" else None,
             column_spacing=12, horizontal_margin=8,
             heading_row_height=64,
             data_row_min_height=52, data_row_max_height=float("inf"),
         )], scroll=ft.ScrollMode.AUTO)], scroll=ft.ScrollMode.AUTO)
 
     def selection_handler(self, row):
-        def select(_):
+        def select(event):
+            if self.key == "queue":
+                identifier = self.order_id(row)
+                value = getattr(event, "data", None)
+                selecting = value in (True, "true") if value is not None else identifier not in self.selected_ids
+                if selecting:
+                    self.selected_ids.add(identifier)
+                else:
+                    self.selected_ids.discard(identifier)
             self.selected = None if row is self.selected else row
             self.render_table()
             self.page.update()
@@ -439,14 +541,24 @@ class MssqlApp:
 
     # Формы бизнес-операций
 
-    async def open_action(self, action, row=None):
+    async def open_action(self, action, row=None, fixed_arguments=None):
         if self.busy or self.repository is None:
             return
         generation = self.generation
         repository = self.repository
         selected = dict(row if row is not None else self.selected or {})
+        if action.method == "update_order_items" and not selected:
+            self.status.value = "Выберите заказ в таблице, чтобы загрузить его состав и исторические цены"
+            self.page.update()
+            return
+        sensitive = action.method in {"replace_employee", "regenerate_employee_token", "issue_employee_token"}
+        if sensitive and not selected:
+            self.status.value = "Выберите сотрудника в таблице перед выполнением кадровой операции"
+            self.page.update()
+            return
         choices = {}
         initial_pairs = []
+        historical_prices = {}
         self.busy = True
         try:
             for _, kind in action.fields:
@@ -456,6 +568,7 @@ class MssqlApp:
             if selected and action.method == "update_order_items":
                 items = await asyncio.to_thread(repository.get_order_items, selected["id"])
                 initial_pairs = [(row["ID_услуги"], row["Количество"]) for row in items]
+                historical_prices = {row["ID_услуги"]: row["Цена_на_момент"] for row in items}
             if selected and action.method == "update_service_materials":
                 norms = await asyncio.to_thread(repository.get_service_materials, selected["ID_услуги"])
                 initial_pairs = [(row["ID_материала"], row["Количество_расхода"]) for row in norms]
@@ -475,19 +588,36 @@ class MssqlApp:
             return
         controls = []
         readers = []
+        if fixed_arguments is not None:
+            controls.append(ft.Text(f"Заказы — {', '.join(str(value) for value in fixed_arguments[0])}"))
+            controls.append(ft.Text(f"Новый статус — {fixed_arguments[1]}"))
         for label, kind in action.fields:
-            control, reader = self.form_field(label, kind, choices, selected, initial_pairs)
+            control, reader = self.form_field(label, kind, choices, selected, initial_pairs, historical_prices)
             controls.append(control)
             readers.append(reader)
+        confirmation = None
+        if sensitive:
+            name = selected.get("name", selected.get("ФИО", ""))
+            controls.append(ft.Text(f"Сотрудник — {name}", weight=ft.FontWeight.BOLD))
+            consequences = {
+                "replace_employee": "Прежний сотрудник потеряет доступ. Активные заказы фотографа будут переданы замене.",
+                "regenerate_employee_token": "Прежний токен перестанет действовать для новых подключений.",
+                "issue_employee_token": "Будет создана персональная учётная запись доступа к БД.",
+            }
+            controls.append(ft.Text(consequences[action.method]))
+            confirmation = ft.Checkbox(label="Подтверждаю операцию для выбранного сотрудника", value=False)
+            controls.append(confirmation)
         error = ft.Text(color=ft.Colors.RED_700)
         progress = ft.ProgressBar(visible=False)
         cancel = ft.TextButton("Отмена", on_click=lambda _: self.close_dialog())
 
         async def submit(_):
-            if self.busy:
+            if self.busy or generation != self.generation or repository is not self.repository:
                 return
             try:
-                arguments = [reader() for reader in readers]
+                if confirmation is not None and not confirmation.value:
+                    raise ValueError("Подтвердите кадровую операцию")
+                arguments = fixed_arguments if fixed_arguments is not None else [reader() for reader in readers]
                 if action.method in {"get_revenue", "get_service_popularity"} and arguments[0] > arguments[1]:
                     raise ValueError("Начало периода должно предшествовать окончанию")
             except (ValueError, InvalidOperation) as exc:
@@ -537,14 +667,16 @@ class MssqlApp:
         )
         self.page.show_dialog(self.dialog)
 
-    def form_field(self, label, kind, choices, selected, initial_pairs=()):
+    def form_field(self, label, kind, choices, selected, initial_pairs=(), historical_prices=None):
         if kind == "clients":
             return self.client_picker(choices["clients"])
         if kind in {"items", "norms"}:
-            return self.pair_editor(label, choices["services" if kind == "items" else "materials"], initial_pairs)
+            return self.pair_editor(
+                label, choices["services" if kind == "items" else "materials"], initial_pairs,
+                historical_prices=(historical_prices or {}) if kind == "items" else None,
+            )
         options = {
             "role": ("Директор", "Менеджер", "Фотограф"),
-            "batch_status": ("В работе", "Выполнен"),
         }
         if kind in choices:
             control = ft.Dropdown(label=label, options=[
@@ -585,11 +717,6 @@ class MssqlApp:
                 return amount
             if kind == "date":
                 return date.fromisoformat(value)
-            if kind == "ids":
-                ids = [int(part.strip()) for part in value.split(",")]
-                if any(number <= 0 for number in ids) or len(ids) != len(set(ids)):
-                    raise ValueError("Укажите уникальные положительные ID заказов")
-                return ids
             return value
         return control, read
 
@@ -623,20 +750,73 @@ class MssqlApp:
 
         return ft.Column([search, dropdown, empty], tight=True, spacing=8), read
 
-    def pair_editor(self, label, choices, initial_pairs=()):
+    def pair_editor(self, label, choices, initial_pairs=(), historical_prices=None):
         rows = ft.Column()
+        preview = historical_prices is not None
+        prices = {str(item["id"]): item.get("price") for item in choices}
+        if preview:
+            prices.update({str(key): value for key, value in historical_prices.items()})
+        total = ft.Text(size=18, weight=ft.FontWeight.BOLD)
+
+        def recalculate(_=None):
+            amount = Decimal("0")
+            valid = bool(rows.controls)
+            seen = set()
+            for row in rows.controls:
+                item, quantity = row.controls[:2]
+                item.error_text = None
+                quantity.error = None
+                duplicate = bool(item.value) and item.value in seen
+                if duplicate:
+                    item.error_text = "Услуга уже добавлена"
+                seen.add(item.value)
+                price = prices.get(item.value)
+                try:
+                    count = int(quantity.value or "0")
+                    if not 1 <= count <= 2_147_483_647:
+                        raise ValueError
+                except ValueError:
+                    count = 0
+                    quantity.error = "Введите положительное целое количество"
+                line = row.controls[3].controls
+                if price is None:
+                    line[0].value = "Цена —"
+                    line[1].value = "Сумма —"
+                    valid = False
+                    continue
+                price = Decimal(str(price))
+                line[0].value = f"{price:.2f} ₽ / ед."
+                if not count or duplicate:
+                    line[1].value = "Сумма —"
+                    valid = False
+                    continue
+                subtotal = price * count
+                line[1].value = f"{subtotal:.2f} ₽"
+                amount += subtotal
+            total.value = f"Предварительный итог — {amount:.2f} ₽" if valid else "Итог — заполните корректный состав"
+            if _ is not None:
+                self.page.update()
+
         def add(_=None):
             item = ft.Dropdown(label="Услуга / материал", expand=True, options=[
                 ft.DropdownOption(key=str(row["id"]), text=f'{row["id"]} · {row["name"]}') for row in choices
             ])
-            quantity = ft.TextField(label="Количество", value="1", width=120)
+            quantity = ft.TextField(label="Количество", value="1", width=105)
             row = ft.Row([item, quantity])
             def remove(_):
                 rows.controls.remove(row)
+                if preview:
+                    recalculate()
                 self.page.update()
             row.controls.append(ft.IconButton(ft.Icons.DELETE_OUTLINE, tooltip="Удалить строку", on_click=remove))
+            if preview:
+                row.controls.append(ft.Column([ft.Text(size=12), ft.Text(weight=ft.FontWeight.W_600)], width=140, spacing=4))
+                item.on_select = recalculate
+                quantity.on_change = recalculate
             rows.controls.append(row)
             if _ is not None:
+                if preview:
+                    recalculate()
                 self.page.update()
         for item_id, quantity in initial_pairs:
             add()
@@ -644,15 +824,31 @@ class MssqlApp:
             rows.controls[-1].controls[1].value = str(quantity)
         if not initial_pairs:
             add()
+        if preview:
+            recalculate()
         def read():
             result = []
             for row in rows.controls:
                 item, quantity = row.controls[:2]
                 if not item.value:
                     raise ValueError("Выберите услугу или материал в каждой строке")
-                result.append((int(item.value), int(quantity.value or "0")))
+                count = int(quantity.value or "0")
+                if not 1 <= count <= 2_147_483_647:
+                    raise ValueError("Количество должно быть положительным целым числом в пределах SQL int")
+                result.append((int(item.value), count))
+            if not result:
+                raise ValueError("Добавьте хотя бы одну позицию")
+            if len({item_id for item_id, _ in result}) != len(result):
+                raise ValueError("Объедините повторяющиеся услуги или материалы в одну позицию")
             return result
-        return ft.Column([ft.Text(label), rows, ft.TextButton("Добавить строку", on_click=add)]), read
+        controls = [ft.Text(label), rows, ft.TextButton("Добавить строку", on_click=add)]
+        if preview:
+            controls.extend([
+                total,
+                ft.Text("Окончательную сумму рассчитает SQL Server при сохранении.",
+                        size=12, color=ft.Colors.BLUE_GREY_700),
+            ])
+        return ft.Column(controls), read
 
     # Результаты операций и выдача токенов
 
@@ -661,11 +857,17 @@ class MssqlApp:
             for control in self.dialog.content.controls:
                 if isinstance(control, ft.TextField) and "токен" in str(control.label).lower():
                     control.value = ""
+                if isinstance(control, ft.TextButton):
+                    control.action = None
             self.dialog.open = False
             self.dialog = None
         self.page.update()
 
     def show_result(self, action, arguments, result):
+        if action.method == "process_orders":
+            self.show_batch_result(result)
+            return
+        generation = self.generation
         if isinstance(result, dict):
             records = [result]
         elif isinstance(result, list):
@@ -673,15 +875,23 @@ class MssqlApp:
         else:
             records = [{"Результат": result}]
         controls = []
-        for record in records:
+        if isinstance(result, list):
+            controls.append(result_table(records))
+        for record in records if not isinstance(result, list) else []:
             for key, value in record.items():
                 if key == "Токен":
                     controls.append(ft.TextField(label="Новый токен · сохраните перед закрытием", value=value, read_only=True))
+                    controls.append(ft.TextButton("Копировать токен", icon=ft.Icons.CONTENT_COPY,
+                                                  action=ft.CopyToClipboard(value)))
                 else:
                     controls.append(ft.Text(f"{key.replace('_', ' ')} — {self.format_value(value)}", selectable=True))
             controls.append(ft.Divider())
         if not records:
-            controls.append(ft.Text("Нет строк результата"))
+            if not isinstance(result, list):
+                controls.append(ft.Text("Нет строк результата"))
+        duplicate_client = action.method == "create_client" and isinstance(result, dict) and not result.get("Создан", True)
+        if duplicate_client:
+            controls.insert(0, ft.Text("Этот телефон уже есть в базе. Возвращена запись существующего клиента."))
         self_replaced = (
             action.method in {"replace_employee", "regenerate_employee_token"}
             and arguments[0] == self.employee["ID_сотрудника"]
@@ -692,15 +902,44 @@ class MssqlApp:
             for control in controls:
                 if isinstance(control, ft.TextField):
                     control.value = ""
-            if self_replaced and self.employee is not None:
+                if isinstance(control, ft.TextButton):
+                    control.action = None
+            if self_replaced and self.employee is not None and generation == self.generation:
                 self.logout()
         def done(event):
             self.close_dialog()
             dismiss(event)
         self.dialog = ft.AlertDialog(
-            modal=True, title=ft.Text("Операция выполнена" if action.writing else action.title),
+            modal=True, title=ft.Text("Клиент уже существует" if duplicate_client else "Операция выполнена" if action.writing else action.title),
             content=ft.Column(controls, tight=True, width=620, scroll=ft.ScrollMode.AUTO),
             actions=[ft.TextButton("Закрыть", on_click=done)],
             on_dismiss=dismiss,
+        )
+        self.page.show_dialog(self.dialog)
+
+    def show_batch_result(self, records):
+        successful = sum(bool(record["Успех"]) for record in records)
+        table_rows = []
+        for record in records:
+            success = bool(record["Успех"])
+            color = ft.Colors.GREEN_800 if success else ft.Colors.RED_800
+            table_rows.append(ft.DataRow(cells=[
+                ft.DataCell(ft.Text(str(record["ID_заказа"]))),
+                ft.DataCell(ft.Text("Успешно" if success else "Ошибка", color=color)),
+                ft.DataCell(ft.Text(self.format_value(record.get("Код_ошибки")))),
+                ft.DataCell(ft.Container(ft.Text(str(record.get("Сообщение") or "—"), no_wrap=False), width=280)),
+            ]))
+        table = ft.DataTable(
+            columns=[ft.DataColumn(ft.Text(label)) for label in ("", "Результат", "Код", "Сообщение")],
+            rows=table_rows, column_spacing=12, horizontal_margin=8,
+            data_row_min_height=48, data_row_max_height=float("inf"),
+        )
+        self.dialog = ft.AlertDialog(
+            modal=True, title=ft.Text("Пакетная обработка завершена"),
+            content=ft.Column([
+                ft.Text(f"Успешно — {successful} · Ошибок — {len(records) - successful}"),
+                ft.Row([table], scroll=ft.ScrollMode.AUTO),
+            ], tight=True, width=660, scroll=ft.ScrollMode.AUTO),
+            actions=[ft.TextButton("Закрыть", on_click=lambda _: self.close_dialog())],
         )
         self.page.show_dialog(self.dialog)

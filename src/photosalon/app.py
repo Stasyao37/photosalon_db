@@ -8,7 +8,6 @@ import flet as ft
 from .config import load_config
 from .repository import Record, Repository
 from .repositories.mock import MockRepository
-from .repositories.mssql import MssqlRepository
 
 
 STATUS_COLORS = {
@@ -90,7 +89,7 @@ ENTITIES = (
 )
 
 COLUMN_LABELS = {
-    "id": "ID",
+    "id": "",
     "name": "Наименование",
     "phone": "Телефон",
     "price": "Цена, ₽",
@@ -118,12 +117,9 @@ class PhotosalonApp:
         except ValueError as exc:
             raise RuntimeError(str(exc)) from exc
         self.config = config
-        self.repository: Repository
         if config.data_source == "mssql":
-            raise RuntimeError("Вход в MSSQL по токену ещё не реализован")
-        else:
-            self.repository = MockRepository()
-        self.views: dict[str, ft.Control] = {}
+            raise RuntimeError("Демонстрационный интерфейс требует APP_DATA_SOURCE=mock")
+        self.repository: Repository = MockRepository()
         self.current_key = "dashboard"
         self.database_connected = False
         self.database_log: list[str] = []
@@ -358,28 +354,14 @@ class PhotosalonApp:
         ], scroll=ft.ScrollMode.AUTO, spacing=14, expand=True)
 
     def check_database_connection(self, _: ft.ControlEvent) -> None:
-        if self.config.data_source == "mock":
-            self.database_connected = True
-            self.database_log = [
-                "1. Приложение работает в mock-режиме.",
-                "2. Подключение к SQL Server не выполнялось.",
-                "3. Демо-данные загружены в память.",
-            ]
-            message = "Mock-режим активен"
-        else:
-            try:
-                self.repository.check_connection()
-            except (RuntimeError, NotImplementedError) as exc:
-                self.database_connected = False
-                self.database_log = [str(exc)]
-                self.notify(str(exc), error=True)
-                self.show("database")
-                return
-            self.database_connected = True
-            self.database_log = ["Подключение к SQL Server установлено."]
-            message = "Подключение к SQL Server установлено"
+        self.database_connected = True
+        self.database_log = [
+            "Приложение работает в mock-режиме.",
+            "Подключение к SQL Server не выполнялось.",
+            "Демо-данные загружены в память.",
+        ]
         self.show("database")
-        self.notify(message)
+        self.notify("Mock-режим активен")
 
     def disconnect_database(self, _: ft.ControlEvent) -> None:
         self.database_connected = False
@@ -396,7 +378,10 @@ class PhotosalonApp:
         )
         table = ft.DataTable(
             columns=[
-                *(ft.DataColumn(ft.Text(COLUMN_LABELS.get(key, key))) for key in entity.columns),
+                *(ft.DataColumn(ft.Text(
+                    next(field.label for field in entity.fields if field.key == "name")
+                    if key == "name" else COLUMN_LABELS.get(key, key)
+                )) for key in entity.columns),
                 ft.DataColumn(ft.Text("")),
             ],
             rows=[],

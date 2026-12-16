@@ -202,6 +202,31 @@ class MssqlRepository:
     def get_service_revenue(self) -> list[Record]:
         return self.database.query("SELECT * FROM dbo.v_Выручка_По_Услугам")
 
+    def get_revenue_trend(self, start: date, end: date, grouping: str = "day") -> list[Record]:
+        periods = {
+            "day": "Дата_заказа",
+            "week": "DATEADD(day, -((DATEDIFF(day, CONVERT(date, '19000101'), Дата_заказа) % 7 + 7) % 7), Дата_заказа)",
+            "month": "DATEFROMPARTS(YEAR(Дата_заказа), MONTH(Дата_заказа), 1)",
+            "year": "DATEFROMPARTS(YEAR(Дата_заказа), 1, 1)",
+        }
+        if grouping not in periods:
+            raise ValueError("Неизвестная группировка выручки")
+        period = periods[grouping]
+        return self.database.query(
+            f"SELECT {period} AS date, SUM(Итоговая_сумма) AS revenue "
+            "FROM dbo.v_Заказ_Подробно WHERE Статус = N'Выполнен' "
+            f"AND Дата_заказа BETWEEN ? AND ? GROUP BY {period} ORDER BY date",
+            (start, end),
+        )
+
+    def get_period_order_counts(self, start: date, end: date) -> Record:
+        return self._one(
+            "SELECT COUNT(*) AS orders, "
+            "COUNT(CASE WHEN Статус = N'Выполнен' THEN 1 END) AS completed "
+            "FROM dbo.v_Заказ_Подробно WHERE Дата_заказа BETWEEN ? AND ?",
+            (start, end),
+        )
+
     def stats(self) -> dict[str, Any]:
         role = self.get_current_employee()["Должность"]
         if role == "Фотограф":

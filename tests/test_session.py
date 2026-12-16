@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pyodbc
+import flet as ft
 
 from photosalon.config import AppConfig, DatabaseConfig
 from photosalon.mssql_ui import ACTIONS, ROLE_SCREENS, MssqlApp
@@ -132,6 +133,7 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_role_forms_construct_without_querying_forbidden_references(self):
         repository = Mock()
         repository.list.return_value = [{"id": 1, "name": "Тест"}]
+        repository.get_order_items.return_value = []
         self.app.repository = repository
         for role, screens in ROLE_SCREENS.items():
             self.app.employee = {"ID_сотрудника": 1, "ФИО": "Тест", "Должность": role}
@@ -139,12 +141,15 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             for key in screens:
                 self.app.key = key
                 for action in self.app.available_actions():
+                    needs_record = action.method in {"update_order_items", "replace_employee", "regenerate_employee_token", "issue_employee_token"}
+                    self.app.selected = {"id": 1, "name": "Тест"} if needs_record else None
                     await self.app.open_action(action)
                     self.assertIsNotNone(self.app.dialog)
                     self.app.close_dialog()
         self.assertNotIn(unittest.mock.call('employees'), repository.list.call_args_list)
 
-    async def test_self_token_is_shown_before_ending_session(self):
+    @patch('flet.controls.services.clipboard.shared_service', return_value=ft.Clipboard())
+    async def test_self_token_is_shown_before_ending_session(self, clipboard):
         repository = Mock()
         repository.regenerate_employee_token.return_value = {"Токен": "new-secret"}
         self.app.repository = repository
@@ -153,14 +158,24 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
         self.app.selected = {"id": 1}
         action = next(a for a in ACTIONS['employees'] if a.method == 'regenerate_employee_token')
         await self.app.open_action(action)
+        confirmation = next(control for control in self.app.dialog.content.controls if isinstance(control, ft.Checkbox))
+        await self.app.dialog.actions[-1].on_click(None)
+        repository.regenerate_employee_token.assert_not_called()
+        confirmation.value = True
         await self.app.dialog.actions[-1].on_click(None)
         repository.get_service_revenue.assert_not_called()
         dialog = self.app.dialog
         token_control = next(control for control in dialog.content.controls if hasattr(control, 'label'))
         self.assertEqual(token_control.value, 'new-secret')
+        copy = next(control for control in dialog.content.controls if isinstance(control, ft.TextButton))
+        self.assertEqual(copy.action.data, 'new-secret')
         dialog.actions[0].on_click(None)
         self.assertEqual(token_control.value, '')
+        self.assertIsNone(copy.action)
         self.assertIsNone(self.app.employee)
+        self.app.employee = {'ID_сотрудника': 2, 'ФИО': 'Другой сотрудник', 'Должность': 'Менеджер'}
+        dialog.on_dismiss(None)
+        self.assertEqual(self.app.employee['ID_сотрудника'], 2)
 
     async def test_row_menu_binds_operation_to_clicked_record(self):
         repository = Mock()
@@ -229,3 +244,175 @@ class WorkspaceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cell.content.bgcolor, STATUS_COLORS[status][0])
         self.assertEqual(len(set(STATUS_COLORS[status][0] for status in
                                  ('Принят', 'В работе', 'Выполнен', 'Отменён'))), 4)
+
+    async def test_order_preview_uses_decimal_and_recalculates_quantity(self):
+        from decimal import Decimal
+        editor, read = self.app.pair_editor(
+            'Состав', [{'id': 1, 'name': 'Печать', 'price': Decimal('0.10')}],
+            [(1, 3)], historical_prices={},
+        )
+        row = editor.controls[1].controls[0]
+        self.assertIn('0.30 ₽', editor.controls[3].value)
+        row.controls[1].value = '7'
+        row.controls[1].on_change(None)
+        self.assertIn('0.70 ₽', editor.controls[3].value)
+        self.assertEqual(read(), [(1, 7)])
+        for value in ('', '0', '-1', '1.5', 'abc', '2147483648'):
+            row.controls[1].value = value
+            row.controls[1].on_change(None)
+            self.assertNotIn('Предварительный итог', editor.controls[3].value)
+            with self.assertRaises(ValueError):
+                read()
+
+    async def test_order_preview_retains_historical_prices_after_remove_and_readd(self):
+        from decimal import Decimal
+        choices = [
+            {'id': 1, 'name': 'Старая услуга', 'price': Decimal('100.00')},
+            {'id': 2, 'name': 'Новая услуга', 'price': Decimal('20.00')},
+        ]
+        editor, read = self.app.pair_editor(
+            'Состав', choices, [(1, 2)], historical_prices={1: Decimal('15.00')},
+        )
+        rows, add, total = editor.controls[1:4]
+        self.assertIn('30.00 ₽', total.value)
+        add.on_click(None)
+        second = rows.controls[1]
+        second.controls[0].value = '2'
+        second.controls[0].on_select(None)
+        self.assertIn('50.00 ₽', total.value)
+        first = rows.controls[0]
+        first.controls[2].on_click(None)
+        self.assertIn('20.00 ₽', total.value)
+        add.on_click(None)
+        readded = rows.controls[1]
+        readded.controls[0].value = '1'
+        readded.controls[0].on_select(None)
+        self.assertIn('35.00 ₽', total.value)
+        self.assertEqual(read(), [(2, 1), (1, 1)])
+        readded.controls[0].value = '2'
+        readded.controls[0].on_select(None)
+        self.assertNotIn('Предварительный итог', total.value)
+        with self.assertRaises(ValueError):
+            read()
+
+    async def test_edit_order_loads_historical_prices_and_sends_only_composition(self):
+        from decimal import Decimal
+        repository = Mock()
+        repository.list.return_value = [{'id': 3, 'name': 'Печать', 'price': Decimal('25.00')}]
+        repository.get_order_items.return_value = [
+            {'ID_услуги': 3, 'Количество': 2, 'Цена_на_момент': Decimal('10.00')},
+        ]
+        repository.update_order_items.return_value = {'ID_заказа': 5, 'Итоговая_сумма': Decimal('20.00')}
+        self.app.repository = repository
+        self.app.employee = {'ID_сотрудника': 1, 'ФИО': 'Тест', 'Должность': 'Менеджер'}
+        self.app.workspace()
+        self.app.selected = {'id': 5}
+        await self.app.open_action(ACTIONS['orders'][1])
+        editor = self.app.dialog.content.controls[1]
+        self.assertIn('20.00 ₽', editor.controls[3].value)
+        repository.get_order_items.assert_called_once_with(5)
+        repository.list.return_value = []
+        await self.app.dialog.actions[-1].on_click(None)
+        repository.update_order_items.assert_called_once_with(5, [(3, 2)])
+
+    async def test_norm_editor_has_no_price_preview(self):
+        editor, read = self.app.pair_editor('Нормы', [{'id': 1, 'name': 'Бумага'}], [(1, 2)])
+        self.assertEqual(len(editor.controls), 3)
+        self.assertEqual(read(), [(1, 2)])
+
+    async def test_queue_filters_and_select_all_only_include_visible_rows(self):
+        self.app.employee = {'ID_сотрудника': 3, 'ФИО': 'Тест', 'Должность': 'Фотограф'}
+        self.app.workspace()
+        self.app.rows = [
+            {'ID_заказа': 1, 'Статус': 'Принят', 'Клиент': 'Анна'},
+            {'ID_заказа': 2, 'Статус': 'В работе', 'Клиент': 'Анна'},
+            {'ID_заказа': 3, 'Статус': 'Принят', 'Клиент': 'Борис'},
+        ]
+        self.app.status_filter.value = 'Принят'
+        self.app.search.value = 'Анна'
+        self.app.select_all(SimpleNamespace(data='true'))
+        self.assertEqual(self.app.selected_ids, {1})
+        self.assertFalse(self.app.batch_start.disabled)
+        self.assertTrue(self.app.batch_complete.disabled)
+        table = self.app.table.content.controls[0].controls[0]
+        self.assertTrue(table.show_checkbox_column)
+        self.app.search.value = ''
+        self.app.select_all(SimpleNamespace(data=True))
+        self.assertEqual(self.app.selected_ids, {1, 3})
+        self.app.status_filter.value = 'В работе'
+        self.app.filter_rows(None)
+        self.assertEqual(self.app.selected_ids, set())
+        self.assertTrue(self.app.batch_start.disabled)
+        self.assertTrue(self.app.batch_complete.disabled)
+
+    async def test_batch_uses_selection_snapshot_and_displays_partial_result(self):
+        repository = Mock()
+        repository.process_orders.return_value = [
+            {'ID_заказа': 1, 'Успех': True, 'Код_ошибки': None, 'Сообщение': 'Готово'},
+            {'ID_заказа': 2, 'Успех': False, 'Код_ошибки': 50015, 'Сообщение': 'Недостаточно материалов'},
+        ]
+        repository.get_order_queue.return_value = []
+        self.app.repository = repository
+        self.app.employee = {'ID_сотрудника': 3, 'ФИО': 'Тест', 'Должность': 'Фотограф'}
+        self.app.workspace()
+        self.app.rows = [{'ID_заказа': i, 'Статус': 'В работе'} for i in (1, 2)]
+        self.app.selected_ids = {1, 2}
+        await self.app.batch_complete.on_click(None)
+        self.assertIn('1, 2', self.app.dialog.content.controls[0].value)
+        self.app.selected_ids = {99}
+        await self.app.dialog.actions[-1].on_click(None)
+        repository.process_orders.assert_called_once_with([1, 2], 'Выполнен')
+        self.assertEqual(self.app.selected_ids, set())
+        summary, result = self.app.dialog.content.controls
+        self.assertIn('Успешно — 1', summary.value)
+        self.assertIn('Ошибок — 1', summary.value)
+        table = result.controls[0]
+        self.assertEqual(len(table.rows), 2)
+        self.assertEqual(table.rows[1].cells[1].content.value, 'Ошибка')
+        self.assertEqual(table.rows[1].cells[2].content.value, '50015')
+
+    async def test_mixed_status_selection_cannot_be_sent(self):
+        from unittest.mock import AsyncMock
+        self.app.employee = {'ID_сотрудника': 3, 'ФИО': 'Тест', 'Должность': 'Фотограф'}
+        self.app.workspace()
+        self.app.rows = [{'id': 1, 'status': 'Принят'}, {'id': 2, 'status': 'В работе'}]
+        self.app.selected_ids = {1, 2}
+        self.app.render_table()
+        self.assertTrue(self.app.batch_start.disabled)
+        self.assertTrue(self.app.batch_complete.disabled)
+        with patch.object(self.app, 'open_action', new_callable=AsyncMock) as open_action:
+            await self.app.batch_start.on_click(None)
+            await self.app.batch_complete.on_click(None)
+            open_action.assert_not_awaited()
+
+    async def test_status_filter_handles_normalized_and_sql_fields(self):
+        from photosalon.mssql_ui import row_status
+        for row in ({'status': 'Создана'}, {'Статус_закупки': 'Создана'}, {'Статус': 'Создана'}):
+            self.assertEqual(row_status(row), 'Создана')
+        self.app.employee = {'ID_сотрудника': 1, 'ФИО': 'Тест', 'Должность': 'Директор'}
+        self.app.workspace()
+        self.app.key = 'employees'
+        self.app.status_filter.visible = True
+        self.app.status_filter.value = 'Действующий'
+        self.app.rows = [{'id': 1, 'status': 'Действующий'}, {'id': 2, 'status': 'Уволен'}]
+        self.assertEqual([row['id'] for row in self.app.visible_rows()], [1])
+
+    async def test_identifier_headers_are_blank_and_values_remain_visible(self):
+        from photosalon.result_views import result_table, column_label
+        for key in ('id', 'client_id', 'ID_заказа', 'ID_услуги', 'ID_материала'):
+            self.assertEqual(column_label(key, {}), '')
+        report = result_table([{'ID_заказа': 15, 'Услуга': 'Печать'}]).controls[0]
+        self.assertEqual(report.columns[0].label.content.value, '')
+        self.assertEqual(report.columns[0].label.width, 48)
+        self.assertEqual(report.rows[0].cells[0].content.content.value, '15')
+
+    async def test_result_lists_use_table_and_duplicate_client_is_explained(self):
+        self.app.employee = {'ID_сотрудника': 1, 'ФИО': 'Тест', 'Должность': 'Менеджер'}
+        self.app.show_result(ACTIONS['clients'][2], [1], [{'ID_заказа': 3, 'Статус': 'Принят'}])
+        table = self.app.dialog.content.controls[0].controls[0]
+        self.assertIsInstance(table, ft.DataTable)
+        self.assertEqual(len(table.rows), 1)
+        self.app.close_dialog()
+        self.app.show_result(ACTIONS['clients'][0], ['Тест', 'телефон'], {'ID_клиента': 1, 'Создан': False})
+        self.assertEqual(self.app.dialog.title.value, 'Клиент уже существует')
+        self.assertIn('существующего клиента', self.app.dialog.content.controls[0].value)
